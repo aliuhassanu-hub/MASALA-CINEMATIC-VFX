@@ -1,0 +1,14 @@
+# Local toolchain downloads / caches
+.tools/
+__pycache__/
+*.pyc
+
+# Bulky / regenerable render outputs
+renders/final_frames/
+renders/final_frames_1080p/
+renders/bench/
+renders/bench_final/
+renders/preview/
+renders/*.log
+MASALA_MASTER.blend
+MASALA_MASTER.blend1
