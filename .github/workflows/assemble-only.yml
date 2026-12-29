@@ -56,6 +56,17 @@ jobs:
           name: masala-scene
           path: masala_scene_bundle
 
+      - name: Flatten downloaded artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p renders/final_frames_1080p renders/logs
+          find . -path ./renders/final_frames_1080p -prune -o -type f -name 'frame_*.png' -print0 | xargs -0 -I{} cp -f {} renders/final_frames_1080p/
+          find . -type f -name '_worker_stats_*.jsonl' -exec cp -f {} renders/final_frames_1080p/ \;
+          find . -type f -name 'render_chunk_*.log' -exec cp -f {} renders/logs/ \;
+          N=$(ls renders/final_frames_1080p/frame_*.png | wc -l)
+          echo "flattened_frames=$N"
+          test "$N" -eq 600
+
       - name: Stage original score and logs
         run: |
           set -euo pipefail
