@@ -1,1 +1,161 @@
-PLACEHOLDER
+name: MASALA Assemble Only - native 1080p master from existing render artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Source run id containing masala-frames-* and masala-scene artifacts"
+        default: "52412739898"
+      crf:
+        description: "x264 CRF for the native 1080p master"
+        default: "15"
+      audio_bitrate:
+        description: "AAC bitrate for the preserved original score"
+        default: "256k"
+      release_tag:
+        description: "GitHub Release tag for the master deliverables"
+        default: "v1.0-cinematic-master"
+
+permissions:
+  contents: read
+
+env:
+  FRAMES_DIR: "renders/final_frames_1080p"
+  AUDIO_SHA256: "a2b041a9120ef12b973077237f7ed3e5847ae2716ac1c91e89f80c3cbb28642a"
+
+jobs:
+  assemble:
+    name: Verify frames, encode native 1080p master, publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Download all 40 frame chunks
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.run_id }}
+          pattern: masala-frames-*
+          path: .
+          merge-multiple: true
+
+      - name: Download scene bundle (original score, scene, build logs)
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.run_id }}
+          name: masala-scene
+          path: masala_scene_bundle
+
+      - name: Stage original score and logs
+        run: |
+          set -euo pipefail
+          mkdir -p renders/audio renders/logs renders/master
+          cp masala_scene_bundle/renders/audio/masala_score.wav renders/audio/masala_score.wav
+          cp masala_scene_bundle/renders/logs/build.log renders/logs/build.log
+          cp masala_scene_bundle/renders/logs/audio.log renders/logs/audio.log
+          cp masala_scene_bundle/renders/logs/scene.sha256 renders/logs/scene.sha256
+          { ffmpeg -version | head -1; python3 --version; nproc; uname -sr; } | tee renders/master/environment.txt
+          N=$(ls renders/final_frames_1080p/frame_*.png | wc -l)
+          echo "downloaded_frames=$N"
+          test "$N" -eq 600
+
+      - name: Encode native 1920x1080 master (no upscale) + QC sheets
+        env:
+          CRF: ${{ inputs.crf }}
+          ABR: ${{ inputs.audio_bitrate }}
+        run: |
+          set -euo pipefail
+          python3 scripts/assemble_video.py \
+            --frames renders/final_frames_1080p --audio renders/audio/masala_score.wav \
+            --out FINAL_MASALA_CINEMATIC_MASTER.mp4 --res 1920x1080 \
+            --crf "$CRF" --preset slow --audio-bitrate "$ABR" \
+            --native 1 --require-res 1920x1080 --qc-prefix renders/master \
+            --expect-audio-sha256 "${{ env.AUDIO_SHA256 }}" \
+            > renders/master/assemble.log 2>&1 || { tail -50 renders/master/assemble.log; exit 1; }
+          tail -6 renders/master/assemble.log
+
+      - name: Verify master (ffprobe, full decode test, frames, audio, worker stats)
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_master.py \
+            --mp4 FINAL_MASALA_CINEMATIC_MASTER.mp4 \
+            --frames renders/final_frames_1080p \
+            --audio renders/audio/masala_score.wav \
+            --json-out renders/master/verification.json | tee renders/master/verification.txt
+          cat renders/master/verification.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Archive frames, stats, QC and compute checksums
+        run: |
+          set -euo pipefail
+          mkdir -p renders/master/archives
+          tar -czf renders/master/archives/render_stats_qc_logs.tar.gz \
+            renders/master/verification.json renders/master/verification.txt renders/master/environment.txt \
+            renders/master/contact_sheet.jpg renders/master/stills renders/master/assemble.log \
+            renders/logs renders/final_frames_1080p/_worker_stats_*.jsonl
+          for r in "1 150" "151 300" "301 450" "451 600"; do
+            set -- $r
+            A=$(printf '%03d' "$1"); B=$(printf '%03d' "$2")
+            echo "packing frames $A-$B"
+            tar -cf "renders/master/archives/frames_${A}-${B}.tar" -C renders/final_frames_1080p $(seq -f 'frame_%04g.png' "$1" "$2")
+          done
+          ls -l renders/master/archives
+          sha256sum FINAL_MASALA_CINEMATIC_MASTER.mp4 renders/master/contact_sheet.jpg renders/master/verification.txt \
+            renders/master/verification.json renders/master/archives/* > renders/master/SHA256SUMS.txt
+          cat renders/master/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (master film, all 600 frames, QC, logs, verification)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then gh release delete "$TAG" --yes --cleanup-tag; fi
+          {
+            echo "# MASALA Cinematic Master - native 1920x1080 Cycles render"
+            echo ""
+            echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            echo "Assets: FINAL_MASALA_CINEMATIC_MASTER.mp4 (25 s, 24 fps, 600 frames, 1920x1080, H.264/AAC),"
+            echo "four frame archives with all 600 rendered PNG frames, QC contact sheet + stills,"
+            echo "verification.json/.txt, SHA256SUMS.txt and render_stats_qc_logs.tar.gz."
+            echo ""
+            echo '```'
+            cat renders/master/verification.txt
+            echo '```'
+          } > renders/master/RELEASE_NOTES.md
+          gh release create "$TAG" \
+            --title "MASALA Cinematic Master - native 1920x1080" \
+            --notes-file renders/master/RELEASE_NOTES.md \
+            FINAL_MASALA_CINEMATIC_MASTER.mp4 \
+            renders/master/contact_sheet.jpg \
+            renders/master/verification.txt \
+            renders/master/verification.json \
+            renders/master/RELEASE_NOTES.md \
+            renders/master/SHA256SUMS.txt \
+            renders/master/archives/*.tar \
+            renders/master/archives/*.tar.gz
+          gh release view "$TAG" --json url,assets -q '.url, (.assets[] | .name + " " + (.size|tostring))'
+
+      - name: Upload master film artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MASALA-CINEMATIC-MASTER-1080p
+          path: |
+            FINAL_MASALA_CINEMATIC_MASTER.mp4
+            renders/master/contact_sheet.jpg
+            renders/master/stills/*.jpg
+            renders/master/verification.txt
+            renders/master/verification.json
+            renders/master/SHA256SUMS.txt
+          retention-days: 30
+          compression-level: 0
